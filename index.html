@@ -157,7 +157,7 @@ input.i:focus,textarea.i:focus{outline:none;border-color:var(--nav)}
 <script>
 'use strict';
 var DEFAULT_URL = '';
-var APP_VERSION = '2.5.0';
+var APP_VERSION = '2.5.1';
 var K = { cfg: 'drs_cfg', snap: 'drs_snap', out: 'drs_outbox', meta: 'drs_meta' };
 var IN_GAS = !!(window.google && google.script && google.script.run);
 
@@ -261,13 +261,15 @@ function pad(n) { return (n < 10 ? '0' : '') + n; }
 function today() { var d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
 function dayOf(iso) { if (!iso) return ''; var d = new Date(iso); if (isNaN(d)) return String(iso).slice(0, 10); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
 function timeOf(iso) { var d = new Date(iso); if (isNaN(d)) return String(iso || ''); return d.toLocaleTimeString('en-CA', { hour: 'numeric', minute: '2-digit' }); }
+var dateLabels = {};
 function niceDate(ymd) {
+  if (Object.prototype.hasOwnProperty.call(dateLabels,ymd)) return dateLabels[ymd];
   if (!ymd) return '';
   var t = today(); if (ymd === t) return 'today';
   var y = new Date(); y.setDate(y.getDate() - 1);
   if (ymd === y.getFullYear() + '-' + pad(y.getMonth() + 1) + '-' + pad(y.getDate())) return 'yesterday';
   var d = new Date(ymd + 'T12:00:00'); if (isNaN(d)) return ymd;
-  return d.toLocaleDateString('en-CA', { month: 'short', day: 'numeric' });
+  return dateLabels[ymd] = d.toLocaleDateString('en-CA', { month: 'short', day: 'numeric' });
 }
 function ago(ts) {
   if (!ts) return 'never';
@@ -405,15 +407,18 @@ function callApi(body, timeoutMs, holder) {
     });
   }
   var ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  var t = setTimeout(function () { if (ctl) ctl.abort(); }, timeoutMs);
-  holder.abort = function () { clearTimeout(t); if (ctl) ctl.abort(); };
-  return fetch(S.cfg.url, {
+  var t, deadline = new Promise(function(resolve,reject){
+    holder.abort = function(){ clearTimeout(t); reject(new Error('timeout')); if (ctl) ctl.abort(); };
+    t = setTimeout(holder.abort,timeoutMs);
+  });
+  var request = Promise.resolve().then(function(){ return fetch(S.cfg.url, {
     method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body),
     redirect: 'follow', credentials: 'omit', cache: 'no-store', signal: ctl ? ctl.signal : undefined
-  }).then(function (r) {
+  }); }).then(function (r) {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     return r.text();
-  }).then(function (txt) {
+  });
+  return Promise.race([request,deadline]).then(function (txt) {
     clearTimeout(t);
     try { return JSON.parse(txt); } catch (e) { var err = new Error('not_json'); err.notJson = true; throw err; }
   }, function (e) { clearTimeout(t); throw e; });
@@ -423,11 +428,11 @@ var syncT;
 function scheduleSync(ms) { clearTimeout(syncT); syncT = setTimeout(sync, ms == null ? 300 : ms); }
 
 // How often to ask the server while the app is on screen. With changes waiting (or no signal) the phone retries
-// quickly and backs off to 30 s; idle, the driver checks every 30 s and the pharmacy PC every 20 s. A poll with
+// quickly and backs off to 30 s; idle, the driver checks every 15 s and the pharmacy PC every 20 s. A poll with
 // nothing new costs the server almost nothing (it answers "same" without reading the sheet).
 function syncDue() {
   if (S.syncing || !S.cfg.pin || S.cfg.pinBad || S.inactive || document.visibilityState !== 'visible') return false;
-  var wait = (S.out.length || S.net === 'offline' || S.busy) ? S.backoff : (S.cfg.role === 'driver' ? 30000 : 20000);
+  var wait = (S.out.length || S.net === 'offline' || S.busy) ? S.backoff : (S.cfg.role === 'driver' ? 15000 : 20000);
   return Date.now() - S.lastTry >= wait;
 }
 var syncCall = {};
@@ -447,8 +452,12 @@ function sync() {
   }
   var body = { action: 'sync', pin: S.cfg.pin, ops: batch, device: S.cfg.device, role: S.cfg.role };
   if (!batch.length && S.meta.rev) body.rev = S.meta.rev; // "anything new since this?"
-  if (S.cfg.role === 'driver' && S.lastFix && Date.now() - S.lastFix.ts < 10 * 60000) body.loc = S.lastFix;
+  if (S.cfg.role === 'driver' && goodFix(S.lastFix)) body.loc = S.lastFix;
   var sentOps = batch.length;
+  if (sentOps && S.fixWait.length) {
+    S.fixWait.forEach(function(w){ if (batch.some(function(o){ return o.opId === w.opId; })) w.sent = true; });
+    saveWait();
+  }
   syncCall = {};
   return callApi(body, Math.min(180000, 30000 + Math.round(size / 3)), syncCall).then(function (res) {
     if (!res || !res.ok) {
@@ -473,10 +482,10 @@ function sync() {
     });
     var hadQueue = S.out.length;
     S.out = S.out.filter(function (o) { return !done[o.opId]; }).concat(retryPhotos);
-    save(K.out, S.out);
+    if (hadQueue) save(K.out, S.out);
     if (res.same) { if (res.driverLoc) S.snap.driverLoc = res.driverLoc; }
     else { S.snap = res.data || S.snap; }
-    save(K.snap, S.snap);
+    if (!res.same) save(K.snap, S.snap);
     if (res.rev) S.meta.rev = res.rev;
     S.meta.lastSync = Date.now(); save(K.meta, S.meta);
     S.net = 'online'; S.err = ''; S.busy = false; S.backoff = 5000;
@@ -523,13 +532,18 @@ function enqueue(op) {
 function findOp(opId) { for (var i = 0; i < S.out.length; i++) if (S.out[i].opId === opId) return S.out[i]; return null; }
 
 /* ---------------------------------------------------------------------- GPS */
+function gpsTime(p) {
+  var stamp = Number(p.timestamp);
+  // WebKit on Windows can return microseconds. Never give an old sample a fresh timestamp.
+  return stamp > 1e14 ? stamp / 1000 : stamp || 0;
+}
 function getFix(timeout, maxAge) {
   return new Promise(function (res, rej) {
     if (!navigator.geolocation) return rej({ code: 9 });
     // Callers that accept a recent fix (maxAge) get the watch's latest one at once while the watch is running.
     if (gpsWatch != null && maxAge && S.lastFix && Date.now() - S.lastFix.ts < maxAge) return res(S.lastFix);
     navigator.geolocation.getCurrentPosition(function (p) {
-      var f = { lat: +p.coords.latitude.toFixed(6), lng: +p.coords.longitude.toFixed(6), acc: Math.round(p.coords.accuracy || 0), ts: Date.now() };
+      var f = { lat: +p.coords.latitude.toFixed(6), lng: +p.coords.longitude.toFixed(6), acc: Math.ceil(p.coords.accuracy || 9999), ts: gpsTime(p) };
       S.lastFix = f; res(f);
     }, function (e) { rej(e || { code: 2 }); }, { enableHighAccuracy: true, timeout: timeout || 25000, maximumAge: maxAge == null ? 0 : maxAge });
   });
@@ -558,20 +572,38 @@ function gpsOn(ms) {
   if (gpsWatch != null || !navigator.geolocation) return;
   try {
     gpsWatch = navigator.geolocation.watchPosition(function (p) {
-      var f = { lat: +p.coords.latitude.toFixed(6), lng: +p.coords.longitude.toFixed(6), acc: Math.round(p.coords.accuracy || 0), ts: Date.now() };
+      var f = { lat: +p.coords.latitude.toFixed(6), lng: +p.coords.longitude.toFixed(6), acc: Math.ceil(p.coords.accuracy || 9999), ts: gpsTime(p) };
       S.lastFix = f; onFix(f);
       if (Date.now() > gpsWatchUntil && !S.sh && !S.fixWait.length) gpsOff();
     }, function (e) {
       var sh = S.sh;
       if (sh && !sh.fix) { sh.gpsBusy = false; sh.fixErr = e || { code: 2 }; refreshSheet(); }
-      if (e && e.code === 1) gpsOff(); // permission off: watching is pointless
+      if (e && e.code === 1) { S.gpsDenied = true; gpsOff(); } // permission off: watching is pointless
     }, { enableHighAccuracy: true, timeout: 30000, maximumAge: 0 });
   } catch (e) { gpsWatch = null; }
 }
 function gpsOff() { if (gpsWatch != null && navigator.geolocation) { try { navigator.geolocation.clearWatch(gpsWatch); } catch (e) {} } gpsWatch = null; }
-function gpsTick() { if (gpsWatch != null && !S.sh && (!S.fixWait.length || Date.now() > gpsWatchUntil)) gpsOff(); }
+function goodFix(f) { return f && f.acc > 0 && f.acc <= 65 && Date.now() - f.ts < 30000 && f.ts <= Date.now() + 2000; }
+var nextGpsTry = 0;
+function gpsTick() {
+  if (S.sh && S.sh.fix && !goodFix(S.sh.fix)) refreshSheet();
+  if (S.ready && !S.gpsDenied && document.visibilityState === 'visible' && Date.now() > nextGpsTry &&
+      (S.fixWait.length || (S.sh && ['pin','new','complete'].indexOf(S.sh.kind) >= 0 && !goodFix(S.sh.fix)))) {
+    nextGpsTry = Date.now() + 12000;
+    var activeSheet = S.sh, waiting = S.fixWait[0];
+    getFix(10000).then(function(f){
+      if ((activeSheet && activeSheet === S.sh) || (waiting && S.fixWait[0] === waiting)) onFix(f);
+    }, function(){});
+  }
+  if (S.ready && S.fixWait.length && gpsWatch == null && document.visibilityState === 'visible' && !S.gpsDenied) gpsOn(60000);
+  if (gpsWatch != null && !S.sh && (!S.fixWait.length || Date.now() > gpsWatchUntil)) gpsOff(); }
 function onFix(f) {
   var sh = S.sh;
+  if (!goodFix(f)) {
+    if (sh && !goodFix(sh.fix)) { sh.fix = null; sh.gpsBusy = true; sh.rough = f.acc; refreshSheet(); }
+    return;
+  }
+  S.gpsDenied = false;
   if (sh && (sh.kind === 'complete' || sh.kind === 'pin' || sh.kind === 'new')) {
     // Take the new fix unless the one we have is fresher and tighter.
     if (!sh.fix || f.acc <= sh.fix.acc || f.ts - sh.fix.ts > 20000) sh.fix = f;
@@ -583,41 +615,48 @@ function onFix(f) {
 // A change saved before GPS answered: when the fix comes, write it into the change if it is still on the phone,
 // otherwise send a small follow-up (drop point for a delivery, pin for a new patient). Repeats are harmless.
 function waitForFix(w) {
-  w.started = Date.now(); w.until = w.started + 10 * 60000;
+  delete w.fallback; w.started = Date.now(); w.until = w.started + 60000;
   S.fixWait.push(w); saveWait();
-  gpsOn(10 * 60000);
+  gpsOn(60000);
 }
 function saveWait() { S.meta.fixWait = S.fixWait; save(K.meta, S.meta); }
 // Returns true when the change was still on the phone and got the coordinates written in.
 function applyWaiter(w, f) {
+  // A request already in flight contains the old coordinates. Send a separate, retryable update.
   var op = findOp(w.opId);
-  if (op && op.type === 'complete') { op.lat = f.lat; op.lng = f.lng; return true; }
-  if (op && op.type === 'add') { op.stop.lat = f.lat; op.stop.lng = f.lng; return true; }
+  if (op && op.type === 'complete') {
+    op.lat = f.lat; op.lng = f.lng;
+    if (w.sent) enqueue({ type: 'drop', id: w.id, lat: f.lat, lng: f.lng });
+    return true;
+  }
+  if (op && op.type === 'add') {
+    op.stop.lat = f.lat; op.stop.lng = f.lng;
+    if (w.sent) enqueue({ type: 'pin', patient:w.patient, lat:f.lat, lng:f.lng, address:w.address || '' });
+    return true;
+  }
   if (w.type === 'complete') enqueue({ type: 'drop', id: w.id, lat: f.lat, lng: f.lng });
   else if (w.type === 'add') enqueue({ type: 'pin', patient: w.patient, lat: f.lat, lng: f.lng, address: w.address || '' });
   return false;
 }
 function attachFix(f) {
   if (!S.fixWait.length) return;
-  // A tight fix is taken at once; a rough one (over 150 m) only after a minute of trying.
-  var now = Date.now(), take = [], keep = [];
-  S.fixWait.forEach(function (w) { (f.acc <= 150 || now - w.started > 60000 ? take : keep).push(w); });
+  expireWaits();
+  var take = [], keep = [];
+  S.fixWait.forEach(function(w){ (goodFix(f) && f.ts >= w.started - 1000 ? take : keep).push(w); });
   if (!take.length) return;
-  S.fixWait = keep; saveWait();
+  S.fixWait = keep;
   var touched = false;
   take.forEach(function (w) { if (applyWaiter(w, f)) touched = true; });
   if (touched) { save(K.out, S.out); computeView(); renderDynamic(); scheduleSync(250); }
   if (!S.sh && !S.fixWait.length) gpsOff();
+  saveWait();
   toast('GPS pin attached.', 2500);
 }
-// GPS never answered: after 10 minutes the last known position (if there was one) is used rather than nothing.
+// Do not use the previous stop or a later stop as a drop point.
 function expireWaits() {
-  var now = Date.now(), late = S.fixWait.filter(function (w) { return now > w.until; });
-  if (!late.length) return;
-  S.fixWait = S.fixWait.filter(function (w) { return now <= w.until; }); saveWait();
-  var touched = false;
-  late.forEach(function (w) { if (w.fallback && applyWaiter(w, w.fallback)) touched = true; });
-  if (touched) { save(K.out, S.out); computeView(); renderDynamic(); scheduleSync(250); }
+  var now = Date.now(), n = S.fixWait.length;
+  S.fixWait = S.fixWait.filter(function(w){ return now <= Math.min(w.until, w.started + 60000); });
+  if (n !== S.fixWait.length) { saveWait(); toast('Delivery saved without a GPS pin. No accurate fix received.',5000); }
 }
 
 /* -------------------------------------------------------------------- photos */
@@ -625,7 +664,10 @@ function compressPhoto(file) {
   return new Promise(function (res, rej) {
     var url = URL.createObjectURL(file);
     var img = new Image();
+    var timer = setTimeout(function(){ img.onload = img.onerror = null; URL.revokeObjectURL(url); rej(new Error('photo_timeout')); },15000);
     img.onload = function () {
+      clearTimeout(timer);
+      try {
       // 640 px on the long side at JPEG quality 0.45: a package on a doorstep stays readable at 50-90 KB,
       // which still goes through on one bar of signal.
       var max = 640, w = img.naturalWidth, h = img.naturalHeight;
@@ -634,8 +676,9 @@ function compressPhoto(file) {
       c.getContext('2d').drawImage(img, 0, 0, w, h);
       URL.revokeObjectURL(url);
       res(c.toDataURL('image/jpeg', 0.45));
+      } catch(e) { URL.revokeObjectURL(url); rej(e); }
     };
-    img.onerror = function () { URL.revokeObjectURL(url); rej(new Error('photo')); };
+    img.onerror = function () { clearTimeout(timer); URL.revokeObjectURL(url); rej(new Error('photo')); };
     img.src = url;
   });
 }
@@ -644,12 +687,23 @@ function compressPhoto(file) {
 function V() { if (!S.view) computeView(); return S.view; }
 // Lists only show the current week (Monday to Sunday). Older deliveries drop off the screen; cash still held is tracked separately and never hidden.
 function weekStart() { var d = new Date(); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
-function thisWeek(s) { var d = s.date || dayOf(s.created) || today(); return d >= weekStart(); }
-function weekStops() { return V().stops.filter(thisWeek); }
+function weekStops() { var start = weekStart(); return V().stops.filter(function(s){ return (s.date || dayOf(s.created) || today()) >= start; }); }
 function openStops() { return weekStops().filter(function (s) { return s.status === 'pending'; }); }
-// The driver's list: today's deliveries first (then yesterday's leftovers, and so on), in the pharmacy's order within a day.
+// Keep different runs separate, even when sorting by distance or opening Maps.
+var selectedDay = '', screenDay = today();
+function runDay() { return selectedDay || today(); }
+function dayBar() {
+  var dates = {}, t = today(), d = runDay();
+  dates[t] = dates[d] = 0;
+  openStops().forEach(function (s) { var k = s.date || t; if (/^\d{4}-\d{2}-\d{2}$/.test(k)) dates[k] = (dates[k] || 0) + 1; });
+  return '<div class="chips" aria-label="Delivery dates">' + Object.keys(dates).sort(function(a,b){ return a === t ? -1 : b === t ? 1 : a.localeCompare(b); }).map(function(k){
+    var label = k === t ? 'Today' : new Date(k+'T12:00:00').toLocaleDateString('en-CA',{weekday:'short',month:'short',day:'numeric'});
+    return '<button class="chip' + (d===k?' on':'') + '" aria-pressed="' + (d===k) + '" data-act="run-day:' + k + '">' + esc(label) + ' · ' + dates[k] + '</button>';
+  }).join('') + '</div>';
+}
 function driverStops() {
-  var o = openStops().slice();
+  var date = runDay(), t = today();
+  var o = openStops().filter(function(s){return (s.date || t) === date;});
   if (S.nearest && S.lastFix) {
     o.sort(function (a, b) {
       var da = hasPin(a) ? kmBetween(S.lastFix, { lat: num(a.lat), lng: num(a.lng) }) : 1e9;
@@ -730,7 +784,7 @@ function renderPill() {
   var p = $('pill'); if (!p) return;
   var n = S.out.length, stale = S.meta.lastSync && Date.now() - S.meta.lastSync > 10 * 60000;
   if (S.cfg.pinBad) { p.className = 'pill off'; p.innerHTML = '<span class="dot"></span>' + (n ? n + ' saved · PIN needed' : 'PIN needed'); }
-  else if (S.syncing) { p.className = 'pill busy'; p.innerHTML = '<span class="dot"></span>' + (n ? 'Sending ' + n + '…' : 'Updating…'); }
+  else if (S.syncing && S.net !== 'offline') { p.className = 'pill busy'; p.innerHTML = '<span class="dot"></span>' + (n ? 'Sending ' + n + '…' : 'Updating…'); }
   else if (S.net === 'offline') { p.className = 'pill off'; p.innerHTML = '<span class="dot"></span>' + (n ? 'No signal · ' + n + ' saved on phone' : 'No signal'); }
   else if (S.busy) { p.className = 'pill off'; p.innerHTML = '<span class="dot"></span>' + (n ? 'Server busy · ' + n + ' saved on phone' : 'Server busy · retrying'); }
   else if (n) { p.className = 'pill off'; p.innerHTML = '<span class="dot"></span>' + n + ' saved on phone'; }
@@ -749,7 +803,7 @@ function renderPill() {
 function renderDynamic() {
   if (!S.cfg.pin || !S.cfg.role || !$('main')) return;
   renderPill();
-  var c1 = $('cnt-stops'); if (c1) c1.textContent = openStops().length;
+  var c1 = $('cnt-stops'); if (c1) c1.textContent = (S.cfg.role === 'driver' ? driverStops() : openStops()).length;
   var c2 = $('cnt-cash'); if (c2) c2.textContent = cashHeld().length;
   if (S.tab === 'stops' && S.cfg.role === 'driver') renderDriverList();
   else if (S.tab === 'stops') renderPharmList();
@@ -858,7 +912,8 @@ function stopTags(s) {
   else if (s.status === 'delivered') t.push('<span class="tag t-delivered">DELIVERED ' + esc(timeOf(s.deliveredAt)) + (dayOf(s.deliveredAt) !== today() ? ' · ' + esc(niceDate(dayOf(s.deliveredAt))) : '') + '</span>');
   else if (s.status === 'cancelled') t.push('<span class="tag t-pending">CANCELLED</span>');
   else t.push('<span class="tag t-bad">' + (s.status === 'returned' ? 'RETURNED' : 'NO ANSWER') + ' · NOT DELIVERED</span>');
-  if (s.status === 'pending' && s.date && s.date < today()) t.push('<span class="tag t-old">FROM ' + esc(niceDate(s.date).toUpperCase()) + '</span>');
+  if (s.status === 'pending' && s.date && S.cfg.role === 'pharmacy') t.push('<span class="tag">' + esc(niceDate(s.date)) + '</span>');
+  else if (s.status === 'pending' && s.date && s.date < today()) t.push('<span class="tag t-old">FROM ' + esc(niceDate(s.date).toUpperCase()) + '</span>');
   if (s.status === 'delivered' && num(s.collected) > 0) t.push('<span class="tag t-cash">TOOK ' + cad(s.collected) + ' ' + esc((s.method || '').toUpperCase()) + (s.method === 'cash' && !s.settled ? ' · WITH DRIVER' : '') + '</span>');
   t.push(hasPin(s) ? '<span class="tag t-pin">PINNED</span>' : '<span class="tag t-nopin">NO PIN</span>');
   if (s._pending || s._photoPending) t.push('<span class="tag t-wait">SAVED ON PHONE</span>');
@@ -871,6 +926,7 @@ function amtHtml(s) {
 /* ---------------------------------------------------------------- pharmacy */
 function pharmShellHtml() {
   return '<div class="card"><h3>Add a delivery</h3>' +
+    '<label class="f" for="a-date">Delivery date</label><input class="i mb" type="date" id="a-date" required min="' + today() + '" value="' + today() + '">' +
     '<label class="f">Patient last name</label><input class="i mb" id="a-name" autocomplete="off" placeholder="e.g. Sawatzky">' +
     '<div id="a-sugg"></div>' +
     '<div class="grid2 mb"><div><label class="f">Address</label><input class="i" id="a-addr" autocomplete="off" placeholder="Street, town"></div>' +
@@ -890,8 +946,8 @@ function renderPharmList() {
   var ae = document.activeElement;
   if (S.expanded && ae && list.contains(ae) && /^(INPUT|TEXTAREA)$/.test(ae.tagName)) return;
   var o = openStops(), nd = notDelivered(), dt = doneToday();
-  var all = weekStops();
-  var chips = [['open', 'Not delivered yet', o.length], ['nd', 'Failed / removed', nd.length], ['done', 'Done today', dt.length], ['all', 'All', all.length]]
+  var all = V().stops;
+  var chips = [['open', 'Not delivered yet', o.length], ['nd', 'Failed / removed', nd.length], ['done', 'Done today', dt.length], ['all', 'All dates', all.length]]
     .map(function (c) { return '<button class="chip ' + (S.filter === c[0] ? 'on' : '') + '" data-act="filter:' + c[0] + '">' + c[1] + ' · ' + c[2] + '</button>'; }).join('');
   if ($('chips')._h !== chips) { $('chips').innerHTML = chips; $('chips')._h = chips; }
   var rows = S.filter === 'nd' ? nd : S.filter === 'done' ? dt : S.filter === 'all' ? all.slice().reverse() : o;
@@ -948,6 +1004,8 @@ function suggestHtml(q) {
   }).join('') + '</div>';
 }
 function addStopFromForm() {
+  var date = $('a-date').value;
+  if (!date || date < today() || !$('a-date').checkValidity()) { toast('Select today or a future delivery date.'); $('a-date').focus(); return; }
   var name = $('a-name').value.trim();
   if (!name) { toast('Type the patient name.'); $('a-name').focus(); return; }
   var pinText = $('a-pin') ? $('a-pin').value : '';
@@ -955,14 +1013,14 @@ function addStopFromForm() {
   if (pinText.trim() && !parseCoords(pinText)) { toast('That pin could not be read. Paste coordinates like 49.81, -97.12.'); return; }
   var maxSeq = openStops().reduce(function (m, s) { return Math.max(m, num(s.seq)); }, 0);
   enqueue({ type: 'add', stop: {
-    id: uid(), created: new Date().toISOString(), date: today(), seq: String(maxSeq + 1), patient: name,
+    id: uid(), created: new Date().toISOString(), date: date, seq: String(maxSeq + 1), patient: name,
     address: $('a-addr').value.trim(), phone: $('a-phone').value.trim(), note: $('a-note').value.trim(),
     amount: money($('a-amt').value), lat: pin ? pin.lat : '', lng: pin ? pin.lng : '', addedBy: 'pharmacy'
   }});
   ['a-name', 'a-addr', 'a-amt', 'a-phone', 'a-pin', 'a-note'].forEach(function (id) { if ($(id)) $(id).value = ''; });
   $('a-sugg').innerHTML = ''; $('a-pinmsg').textContent = ''; S.add = {};
   S.filter = 'open'; renderDynamic();
-  toast('Added ' + name + '. The driver will see it.');
+  toast('Added ' + name + ' for ' + niceDate(date) + '.');
   $('a-name').focus();
 }
 
@@ -973,7 +1031,7 @@ function driverShellHtml() {
 }
 function renderDriverList() {
   var list = $('list'); if (!list) return;
-  var o = driverStops(), dt = doneToday(), held = cashHeld();
+  var o = driverStops(), dt = runDay() === today() ? doneToday() : [], held = cashHeld();
   var routable = o.filter(function (s) { return destOf(s); });
   var owed = o.reduce(function (t, s) { return t + num(s.amount); }, 0);
   var heldAmt = held.reduce(function (t, s) { return t + num(s.collected); }, 0);
@@ -983,14 +1041,15 @@ function renderDriverList() {
     h += '<div class="row mb"><a class="btn nav grow" id="route" href="' + esc(routeUrl()) + '" target="_blank" rel="noopener">Route in Google Maps (' + Math.min(routable.length, 10) + ')</a>' +
       '<button class="btn ghost sm" data-act="nearest">' + (S.nearest ? 'List order' : 'Nearest first') + '</button></div>';
   }
+  h = dayBar() + (runDay() !== today() ? '<p class="mb"><b>Selected delivery date · ' + esc(niceDate(runDay())) + '</b></p>' : '') + h;
   if ($('dhead')._h !== h) { $('dhead').innerHTML = h; $('dhead')._h = h; }
   var html;
-  if (!o.length && !dt.length) html = '<div class="empty">No deliveries waiting. New ones from the pharmacy appear here.</div>';
+  if (!o.length && !dt.length) html = '<div class="empty">No deliveries for this date. Select another date above if available.</div>';
   else {
     var lastDay = null;
     html = o.map(function (s) {
       var owes = num(s.amount) > 0, nu = navUrl(s), head = '';
-      if (!S.nearest && s.date !== lastDay) { lastDay = s.date; head = '<h3 style="margin:' + (s === o[0] ? '4px' : '18px') + ' 2px 8px;font-size:15px;color:var(--ink2)">' + (s.date === today() ? 'Today' : 'From ' + esc(niceDate(s.date))) + '</h3>'; }
+      if (!S.nearest && s.date !== lastDay) { lastDay = s.date; head = '<h3 style="margin:' + (s === o[0] ? '4px' : '18px') + ' 2px 8px;font-size:15px;color:var(--ink2)">' + (s.date === today() ? 'Today' : 'Scheduled for ' + esc(niceDate(s.date))) + '</h3>'; }
       return head + '<div class="stop s-pending"><div class="stop-main"><div class="stop-body"><div class="stop-name">' + esc(s.patient) + '</div>' +
         '<div class="stop-sub">' + esc(s.address || (hasPin(s) ? 'Pinned location' : 'No address — ask the pharmacy or pin it')) + '</div>' +
         (s.note ? '<div class="stop-sub" style="color:var(--owe);font-weight:700">' + esc(s.note) + '</div>' : '') +
@@ -1095,6 +1154,9 @@ function renderDriverTab() {
 
 /* ------------------------------------------------------------------- sheets */
 function openSheet(state) {
+  if (S.fixWait.length && (!state.id || S.fixWait[0].id !== state.id || S.fixWait[0].type !== 'add') && ['pin','new','complete'].indexOf(state.kind) >= 0) {
+    S.fixWait = []; saveWait(); gpsOff(); toast('Previous stop saved without a fresh GPS pin.',4000);
+  }
   S.sh = state;
   if ((state.kind === 'complete' || state.kind === 'pin' || state.kind === 'new') && !state.fix && S.lastFix && Date.now() - S.lastFix.ts < 90000) {
     state.stale = S.lastFix; // last known position, shown while GPS answers; only used as a last resort (see expireWaits)
@@ -1168,30 +1230,37 @@ function refreshSheet() {
   var sh = S.sh; if (!sh || sh.kind === 'settings' || sh.kind === 'repin') return;
   var g = $('sh-gps');
   if (g) {
-    var canSaveNow = sh.kind === 'pin' ? '' : ' You can Save now; the pin attaches when GPS answers.';
-    if (sh.fix) g.innerHTML = '<div class="gps ok">Location saved: ' + sh.fix.lat.toFixed(5) + ', ' + sh.fix.lng.toFixed(5) + ' (within ' + sh.fix.acc + ' m)' + (sh.gpsBusy ? ' · refining…' : '') + '</div>';
+    var canSaveNow = sh.kind === 'pin' ? '' : ' You can Save now; stay here for GPS for up to 60 seconds.';
+    if (sh.fix && !goodFix(sh.fix)) { sh.fix = null; sh.gpsBusy = true; }
+    if (sh.rough && !sh.fix && !sh.fixErr) g.innerHTML = '<div class="gps wait">Weak GPS · ±' + sh.rough + ' m. Stay at the door for a better reading.' + canSaveNow + '</div>';
+    else if (sh.fix) g.innerHTML = '<div class="gps ok">GPS fix: ' + sh.fix.lat.toFixed(5) + ', ' + sh.fix.lng.toFixed(5) + ' (within ' + sh.fix.acc + ' m)' + (sh.gpsBusy ? ' · refining…' : '') + '</div>';
     else if (sh.gpsBusy && sh.stale) g.innerHTML = '<div class="gps wait">Last known position (' + Math.max(1, Math.round((Date.now() - sh.stale.ts) / 1000)) + ' s ago): ' + sh.stale.lat.toFixed(5) + ', ' + sh.stale.lng.toFixed(5) + ' · getting a fresh GPS fix…' + canSaveNow + '</div>';
     else if (sh.gpsBusy) g.innerHTML = '<div class="gps wait">Getting GPS location… (works without cell signal)' + canSaveNow + '</div>';
     else if (sh.fixErr) g.innerHTML = '<div class="gps err">' + esc(gpsErrText(sh.fixErr)) + '</div>';
   }
   var mp = $('sh-map');
-  if (mp) mp.innerHTML = (sh.fix && navigator.onLine && S.net !== 'offline') ? '<iframe class="map-prev" loading="lazy" src="https://maps.google.com/maps?q=' + sh.fix.lat + ',' + sh.fix.lng + '&z=18&output=embed"></iframe>' : '';
+  var previewKey = sh.fix && navigator.onLine && S.net !== 'offline' ? sh.fix.lat.toFixed(4) + ',' + sh.fix.lng.toFixed(4) : '';
+  if (mp && mp._key !== previewKey) {
+    mp._key = previewKey;
+    mp.innerHTML = (sh.fix && navigator.onLine && S.net !== 'offline') ? '<iframe class="map-prev" loading="lazy" src="https://maps.google.com/maps?q=' + sh.fix.lat + ',' + sh.fix.lng + '&z=18&output=embed"></iframe>' : '';
+  }
   var saveBtn = $('sh-save');
   if (sh.kind === 'complete') {
-    var s = findStop(V().stops, sh.id); if (!s) return;
+    var s = findStop(V().stops, sh.id); if (!s) { closeSheet(); toast('This stop is no longer available. Check with the pharmacy.'); return; }
     sh.outcome = sh.outcome || 'delivered'; sh.method = sh.method || 'cash';
     ['delivered', 'no_answer', 'returned'].forEach(function (o) { var b = $('oc-' + o); if (b) b.className = sh.outcome === o ? 'on' : ''; });
     var owes = num(s.amount) > 0, moneyBox = $('sh-money');
     if (moneyBox) moneyBox.classList.toggle('hidden', sh.outcome !== 'delivered');
     var mc = $('m-cash'), mk = $('m-card');
     if (mc) { mc.className = sh.method === 'cash' ? 'on cash' : ''; mk.className = sh.method === 'card' ? 'on card' : ''; }
-    var amt = $('sh-amt'), need = owes && sh.outcome === 'delivered' && (!amt || amt.value.trim() === '');
+    var amt = $('sh-amt'), need = owes && sh.outcome === 'delivered' && (!amt || !/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(amt.value.trim()));
     var w = $('sh-amtw');
     if (w) w.textContent = (amt && amt.value.trim() !== '' && Math.abs(num(amt.value) - num(s.amount)) >= 0.005) ? 'Does not match: owing ' + cad(s.amount) + ', you typed ' + cad(amt.value) + '. Save only if that is what you got.' : '';
     var ph = $('sh-photo'); if (ph) ph.textContent = sh.photo ? 'Photo attached — tap to retake' : (sh.photoBusy ? 'Processing photo…' : 'Take photo of package');
-    var pv = $('sh-prev'); if (pv) pv.innerHTML = sh.photo ? '<img class="photo-prev" src="' + sh.photo + '" alt="">' : '';
-    saveBtn.disabled = need;
-    saveBtn.textContent = need ? 'Type the amount received first' : 'Save';
+    var pv = $('sh-prev'); if (pv && pv._photo !== sh.photo) { pv._photo = sh.photo; pv.innerHTML = sh.photo ? '<img class="photo-prev" src="' + sh.photo + '" alt="">' : '';
+    }
+    saveBtn.disabled = need || !!sh.photoBusy;
+    saveBtn.textContent = sh.photoBusy ? 'Processing photo…' : need ? 'Type the amount received first' : 'Save';
   } else if (saveBtn) {
     var nameOk = sh.kind !== 'new' || ($('n-name') && $('n-name').value.trim());
     if (sh.kind === 'pin') {
@@ -1204,7 +1273,8 @@ function refreshSheet() {
   }
 }
 function saveComplete() {
-  var sh = S.sh, s = findStop(V().stops, sh.id); if (!s) return;
+  var sh = S.sh, s = findStop(V().stops, sh.id); if (!s || sh.photoBusy || $('sh-save').disabled) return;
+  if (!goodFix(sh.fix)) sh.fix = null;
   var owes = num(s.amount) > 0, amt = $('sh-amt');
   var op = { type: 'complete', id: s.id, status: sh.outcome || 'delivered', note: $('sh-note').value.trim(),
     lat: sh.fix ? sh.fix.lat : '', lng: sh.fix ? sh.fix.lng : '', photo: sh.photo || '' };
@@ -1213,10 +1283,10 @@ function saveComplete() {
   closeSheet();
   enqueue(op);
   if (noFix) waitForFix({ type: 'complete', opId: op.opId, id: s.id, fallback: sh.stale || null });
-  toast((op.status === 'delivered' ? 'Saved: ' + s.patient + ' delivered' + (op.collected ? ', ' + cad(op.collected) + ' ' + op.method : '') + '.' : 'Saved: ' + s.patient + ' not delivered.') + (noFix ? ' GPS pin will attach when it answers.' : ''));
+  toast((op.status === 'delivered' ? 'Saved: ' + s.patient + ' delivered' + (op.collected ? ', ' + cad(op.collected) + ' ' + op.method : '') + '.' : 'Saved: ' + s.patient + ' not delivered.') + (noFix ? ' Stay here up to 60 seconds for GPS.' : ''));
 }
 function savePin() {
-  var sh = S.sh, s = findStop(V().stops, sh.id); if (!s || !sh.fix) return;
+  var sh = S.sh, s = findStop(V().stops, sh.id); if (!s || !goodFix(sh.fix)) { refreshSheet(); return; }
   closeSheet();
   enqueue({ type: 'pin', patient: s.patient, lat: sh.fix.lat, lng: sh.fix.lng, address: s.address || '' });
   toast('Pinned ' + s.patient + '. Next time the route goes straight here.');
@@ -1224,13 +1294,13 @@ function savePin() {
 function saveNew() {
   var sh = S.sh;
   var name = $('n-name').value.trim(); if (!name) return;
-  var now = $('n-now').checked, id = uid(), fix = sh.fix || null, addr = $('n-addr').value.trim();
+  var now = $('n-now').checked, id = uid(), fix = goodFix(sh.fix) ? sh.fix : null, addr = $('n-addr').value.trim();
   var maxSeq = openStops().reduce(function (m, s) { return Math.max(m, num(s.seq)); }, 0);
   var op = { type: 'add', stop: { id: id, created: new Date().toISOString(), date: today(), seq: String(maxSeq + 1), patient: name,
     address: addr, amount: money($('n-amt').value), lat: fix ? fix.lat : '', lng: fix ? fix.lng : '', addedBy: 'driver' } };
   closeSheet();
   enqueue(op);
-  if (!fix) waitForFix({ type: 'add', opId: op.opId, patient: name, address: addr, fallback: sh.stale || null });
+  if (!fix) waitForFix({ id: id, type: 'add', opId: op.opId, patient: name, address: addr, fallback: sh.stale || null });
   toast(fix ? 'Saved ' + name + ' with this location.' : 'Saved ' + name + '. The pin attaches when GPS answers.');
   if (now) { openSheet({ kind: 'complete', id: id, fix: fix }); }
 }
@@ -1260,6 +1330,7 @@ document.addEventListener('click', function (e) {
   if (cmd === 'gate-go') gateGo();
   else if (cmd === 'gate-adv') $('g-adv').classList.toggle('hidden');
   else if (cmd === 'role') { S.cfg.role = arg; saveCfg(); S.tab = 'stops'; S.filter = 'open'; closeSheet(); renderAll(); startDriverLoc(); scheduleSync(100); }
+  else if (cmd === 'run-day') { selectedDay = arg === today() ? '' : arg; S.nearest = false; renderDynamic(); }
   else if (cmd === 'tab') { S.tab = arg; S.expanded = null; renderAll(); }
   else if (cmd === 'filter') { S.filter = arg; S.expanded = null; renderDynamic(); }
   else if (cmd === 'sync' && S.cfg.pinBad) openSheet({ kind: 'repin' });
@@ -1364,12 +1435,12 @@ $('sheet').addEventListener('click', function (e) { if (e.target.id === 'sheet')
 function onForeground() {
   if (document.visibilityState !== 'visible') return;
   unstickSync(); S.backoff = 5000; scheduleSync(200);
-  if (S.cfg.role === 'driver' && gpsWatch == null) getFix(20000, 30000).catch(function () {});
+  expireWaits(); gpsTick(); if (S.cfg.role === 'driver' && gpsWatch == null) getFix(20000, 30000).catch(function () {});
 }
 document.addEventListener('visibilitychange', onForeground);
 window.addEventListener('pageshow', onForeground);
 window.addEventListener('online', function () { S.backoff = 5000; scheduleSync(200); });
-setInterval(function () { if (syncDue()) sync(); gpsTick(); expireWaits(); }, 5000);
+setInterval(function () { if (screenDay !== today()) { screenDay = today(); selectedDay = ''; if ($('a-date')) { $('a-date').min = screenDay; if ($('a-date').value < screenDay) $('a-date').value = screenDay; } renderDynamic(); } if (syncDue()) sync(); gpsTick(); expireWaits(); }, 5000);
 setInterval(function () { if (S.cfg.pin && S.cfg.role && !S.sh) renderPill(); }, 30000);
 
 // Android back button closes an open panel instead of leaving the app.
@@ -1459,7 +1530,7 @@ idbStart(function () {
     save(K.out, S.out); saveCfg(); save(K.snap, S.snap); save(K.meta, S.meta);
     S.ready = true;
     if (changed) { computeView(); renderAll(); }
-    if (S.cfg.pin) scheduleSync(50);
+    expireWaits(); gpsTick(); if (S.cfg.pin) scheduleSync(50);
   });
 });
 </script>
