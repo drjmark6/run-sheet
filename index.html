@@ -159,7 +159,7 @@ input.i:focus,textarea.i:focus{outline:none;border-color:var(--nav)}
 <script>
 'use strict';
 var DEFAULT_URL = '';
-var APP_VERSION = '2.5.2';
+var APP_VERSION = '2.5.3';
 var K = { cfg: 'drs_cfg', snap: 'drs_snap', out: 'drs_outbox', meta: 'drs_meta' };
 var IN_GAS = !!(window.google && google.script && google.script.run);
 
@@ -724,6 +724,8 @@ function driverStops() {
   return o;
 }
 function notDelivered() { return weekStops().filter(function (s) { return s.status === 'no_answer' || s.status === 'returned' || s.status === 'cancelled'; }); }
+function needsRetry(s) { return s.status === 'no_answer' || s.status === 'returned'; }
+function todoCount() { return weekStops().filter(function (s) { return s.status === 'pending' || needsRetry(s); }).length; }
 function doneToday() { var t = today(); return V().stops.filter(function (s) { return isFinal(s.status) && s.status !== 'cancelled' && dayOf(s.deliveredAt) === t; }); }
 // Cash goes back to the pharmacy within CASH_DAYS days of the trip (one trip = one delivery day).
 var CASH_DAYS = 3;
@@ -761,7 +763,7 @@ function renderAll() {
   computeView();
   var tabs = S.cfg.role === 'driver'
     ? [['stops', 'My stops', openStops().length], ['help', 'Help']]
-    : [['stops', 'Deliveries', openStops().length], ['cash', 'Cash', cashHeld().length], ['driver', 'Driver'], ['help', 'Help']];
+    : [['stops', 'Deliveries', todoCount()], ['cash', 'Cash', cashHeld().length], ['driver', 'Driver'], ['help', 'Help']];
   if (!tabs.some(function (t) { return t[0] === S.tab; })) S.tab = 'stops';
   app.innerHTML =
     '<div class="top"><div class="top-row">' +
@@ -805,7 +807,7 @@ function renderPill() {
 function renderDynamic() {
   if (!S.cfg.pin || !S.cfg.role || !$('main')) return;
   renderPill();
-  var c1 = $('cnt-stops'); if (c1) c1.textContent = (S.cfg.role === 'driver' ? driverStops() : openStops()).length;
+  var c1 = $('cnt-stops'); if (c1) c1.textContent = S.cfg.role === 'driver' ? driverStops().length : todoCount();
   var c2 = $('cnt-cash'); if (c2) c2.textContent = cashHeld().length;
   if (S.tab === 'stops' && S.cfg.role === 'driver') renderDriverList();
   else if (S.tab === 'stops') renderPharmList();
@@ -914,7 +916,7 @@ function stopTags(s) {
   else if (s.status === 'delivered') t.push('<span class="tag t-delivered">DELIVERED ' + esc(timeOf(s.deliveredAt)) + (dayOf(s.deliveredAt) !== today() ? ' · ' + esc(niceDate(dayOf(s.deliveredAt))) : '') + '</span>');
   else if (s.status === 'cancelled') t.push('<span class="tag t-pending">CANCELLED</span>');
   else t.push('<span class="tag t-bad">' + (s.status === 'returned' ? 'RETURNED' : 'NO ANSWER') + ' · NOT DELIVERED</span>');
-  if (s.status === 'pending' && s.date && S.cfg.role === 'pharmacy') t.push('<span class="tag">' + esc(niceDate(s.date)) + '</span>');
+  if (S.cfg.role === 'pharmacy') t.push('<span class="tag">' + (s.date ? 'Scheduled ' + esc(s.date) : 'No scheduled date') + '</span>');
   else if (s.status === 'pending' && s.date && s.date < today()) t.push('<span class="tag t-old">FROM ' + esc(niceDate(s.date).toUpperCase()) + '</span>');
   if (s.status === 'delivered' && num(s.collected) > 0) t.push('<span class="tag t-cash">TOOK ' + cad(s.collected) + ' ' + esc((s.method || '').toUpperCase()) + (s.method === 'cash' && !s.settled ? ' · WITH DRIVER' : '') + '</span>');
   t.push(hasPin(s) ? '<span class="tag t-pin">PINNED</span>' : '<span class="tag t-nopin">NO PIN</span>');
@@ -956,18 +958,15 @@ function renderPharmList() {
   // Someone is typing in an opened delivery: do not rebuild the list under their fingers (the next update will).
   var ae = document.activeElement;
   if (S.expanded && ae && list.contains(ae) && /^(INPUT|TEXTAREA)$/.test(ae.tagName)) return;
-  var o = openStops(), nd = notDelivered(), dt = doneToday();
-  var all = V().stops;
-  var chips = [['open', 'Not delivered yet', o.length], ['nd', 'Failed / removed', nd.length], ['done', 'Done today', dt.length], ['all', 'All dates', all.length]]
+  var o = openStops(), nd = notDelivered(), retry = nd.filter(needsRetry);
+  var dt = doneToday().filter(function (s) { return s.status === 'delivered'; });
+  var all = V().stops, query = keyOf($('stop-search').value);
+  var hits = query ? all.filter(function (s) { return matchesSearch(s, query); }).reverse() : [];
+  var chips = query ? '<button class="chip on" data-act="filter:' + S.filter + '">All dates &amp; statuses · ' + hits.length + ' · Clear search ×</button>' :
+    [['open', 'To-do', o.length + retry.length], ['nd', 'Failed / removed', nd.length], ['done', 'Done today', dt.length], ['all', 'All dates', all.length]]
     .map(function (c) { return '<button class="chip ' + (S.filter === c[0] ? 'on' : '') + '" data-act="filter:' + c[0] + '">' + c[1] + ' · ' + c[2] + '</button>'; }).join('');
   if ($('chips')._h !== chips) { $('chips').innerHTML = chips; $('chips')._h = chips; }
-  var rows = S.filter === 'nd' ? nd : S.filter === 'done' ? dt : S.filter === 'all' ? all.slice().reverse() : o;
-  var query = keyOf($('stop-search').value);
-  if (query) rows = rows.filter(function (s) { return matchesSearch(s, query); });
-  var html;
-  if (!rows.length && query) html = '<div class="empty">No matching deliveries in this list.</div>';
-  else if (!rows.length) html = '<div class="empty">' + (S.filter === 'open' ? 'No deliveries waiting.' : 'Nothing here.') + '</div>';
-  else html = rows.map(function (s, idx) {
+  function row(s, idx, rows) {
     var open = S.expanded === s.id;
     var h = '<div class="stop s-' + esc(s.status) + '"><div class="stop-main" data-act="expand:' + esc(s.id) + '">' +
       '<div class="stop-body"><div class="stop-name">' + esc(s.patient) + '</div>' +
@@ -976,9 +975,29 @@ function renderPharmList() {
     if (s.status === 'no_answer' || s.status === 'returned' || s.status === 'cancelled') {
       h += '<div class="stop-actions"><button class="btn go sm" data-act="resend:' + esc(s.id) + '">Send again with the driver</button></div>';
     }
-    if (open) h += pharmEditHtml(s, idx, rows.length);
+    if (open) h += pharmEditHtml(s, idx, !query && S.filter === 'open' ? rows.length : 0);
     return h + '</div>';
-  }).join('');
+  }
+  var html = '';
+  if (!query && S.filter === 'open') {
+    var t = today(), days = {};
+    o.forEach(function (s) {
+      var d = s.date || t;
+      (days[d] || (days[d] = [])).push(s);
+    });
+    function addDay(d) {
+      var label = d === t ? 'Today' : (d < t ? 'Overdue · ' : 'Upcoming · ') + weekday(d);
+      html += '<h3>' + esc(label) + ' · ' + days[d].length + '</h3>' + days[d].map(row).join('');
+    }
+    var dates = Object.keys(days).sort();
+    dates.forEach(function (d) { if (d <= t) addDay(d); });
+    if (retry.length) html += '<h3>Needs retry · ' + retry.length + '</h3>' + retry.map(row).join('');
+    dates.forEach(function (d) { if (d > t) addDay(d); });
+    if (!html) html = '<div class="empty">No deliveries waiting.</div>';
+  } else {
+    var rows = query ? hits : S.filter === 'nd' ? nd : S.filter === 'done' ? dt : all.slice().reverse();
+    html = rows.map(row).join('') || '<div class="empty">' + (query ? 'No matching deliveries across all dates.' : 'Nothing here.') + '</div>';
+  }
   if (list._h !== html) { list.innerHTML = html; list._h = html; }
 }
 function pharmEditHtml(s, idx, n) {
@@ -1001,8 +1020,8 @@ function pharmEditHtml(s, idx, n) {
       '<label class="f">Pin (coordinates or full Google Maps link)</label><input class="i mb" id="e-pin" placeholder="' + (hasPin(s) ? esc(s.lat + ', ' + s.lng) : '49.8123, -97.1234') + '">' +
       '<label class="f">Note for driver</label><input class="i mb" id="e-note" value="' + esc(s.note) + '">' +
       '<div class="row mb"><button class="btn go grow" data-act="save-edit:' + esc(s.id) + '">Save changes</button>' +
-      '<button class="btn ghost sm" data-act="move:' + esc(s.id) + ':-1"' + (idx === 0 ? ' disabled' : '') + '>&uarr;</button>' +
-      '<button class="btn ghost sm" data-act="move:' + esc(s.id) + ':1"' + (idx === n - 1 ? ' disabled' : '') + '>&darr;</button></div>' +
+      (n > 1 ? '<button class="btn ghost sm" data-act="move:' + esc(s.id) + ':-1"' + (idx === 0 ? ' disabled' : '') + '>&uarr;</button>' +
+      '<button class="btn ghost sm" data-act="move:' + esc(s.id) + ':1"' + (idx === n - 1 ? ' disabled' : '') + '>&darr;</button>' : '') + '</div>' +
       '<button class="link" style="color:var(--bad)" data-act="cancel-stop:' + esc(s.id) + '">Cancel this delivery</button>';
   }
   if (hasPin(s)) h += ' <a class="link" href="' + pinUrl(s.lat, s.lng) + '" target="_blank" rel="noopener">See pin on map</a>';
@@ -1087,7 +1106,7 @@ function renderDriverList() {
         '<div class="stop-actions" style="padding-top:0"><button class="link" style="color:var(--bad);font-size:13px" data-act="drv-remove:' + esc(s.id) + '">Remove from my list</button></div></div>';
     }).join('');
     if (dt.length) {
-      html += '<h3 style="margin:18px 2px 8px;font-size:15px;color:var(--ink2)">Done today · ' + dt.length + '</h3>' + dt.slice().reverse().map(function (s) {
+      html += '<h3 style="margin:18px 2px 8px;font-size:15px;color:var(--ink2)">Delivered or attempted today · ' + dt.length + '</h3>' + dt.slice().reverse().map(function (s) {
         return '<div class="stop s-' + esc(s.status) + '"><div class="stop-main"><div class="stop-body"><div class="stop-name">' + esc(s.patient) + '</div>' + stopTags(s) + '</div>' + amtHtml(s) + '</div></div>';
       }).join('');
     }
@@ -1162,7 +1181,8 @@ function doSettle() {
 /* ---------------------------------------------------------------- driver tab */
 function renderDriverTab() {
   var loc = S.snap.driverLoc, o = openStops(), dt = doneToday();
-  var h = '<div class="tiles"><div class="tile"><div class="l">Waiting</div><div class="v num">' + o.length + '</div></div><div class="tile"><div class="l">Done today</div><div class="v num">' + dt.length + '</div></div></div>';
+  var waitingToday = o.filter(function (s) { return (s.date || today()) === today(); }).length;
+  var h = '<div class="tiles"><div class="tile"><div class="l">Waiting today</div><div class="v num">' + waitingToday + '</div><div class="muted">' + o.length + ' pending across route dates</div></div><div class="tile"><div class="l">Done today</div><div class="v num">' + dt.filter(function (s) { return s.status === 'delivered'; }).length + '</div></div></div>';
   if (!loc) h += '<div class="card"><b>No driver location yet.</b><p class="muted">It appears once the driver opens the app in Driver mode with location allowed and has signal.</p></div>';
   else {
     var stale = Date.now() - loc.ts > 10 * 60000;
@@ -1211,7 +1231,7 @@ function buildSheet() {
   } else if (sh.kind === 'pin' || sh.kind === 'new') {
     var st = sh.kind === 'pin' ? findStop(V().stops, sh.id) : null;
     box.innerHTML = '<div class="sheet-head"><div><h2>' + (sh.kind === 'new' ? 'New patient here' : 'Pin ' + esc(st ? st.patient : '')) + '</h2>' +
-      '<div class="muted">Saves the exact spot you are standing. Works with no cell signal.</div></div><button class="x" data-act="close-sheet">&times;</button></div>' +
+      '<div class="muted">' + (sh.kind === 'new' ? 'For today. Select a saved pin or use your location for a new patient.' : 'Saves your current location, even offline.') + '</div></div><button class="x" data-act="close-sheet">&times;</button></div>' +
       '<div id="sh-gps"></div><div id="sh-map"></div>' +
       '<button class="btn ghost full mb" data-act="retry-gps">Try again / refresh location</button>' +
       (sh.kind === 'new' ?
@@ -1254,6 +1274,10 @@ function grabGps() {
 function refreshSheet() {
   var sh = S.sh; if (!sh || sh.kind === 'settings' || sh.kind === 'repin') return;
   var g = $('sh-gps');
+  if (sh.kind === 'new') {
+    g.hidden = $('sh-map').hidden = !!sh.savedPatient;
+    document.querySelector('[data-act="retry-gps"]').classList.toggle('hidden', !!sh.savedPatient);
+  }
   if (g) {
     var canSaveNow = sh.kind === 'pin' ? '' : ' You can Save now; stay here for GPS for up to 60 seconds.';
     if (sh.fix && !goodFix(sh.fix)) { sh.fix = null; sh.gpsBusy = true; }
@@ -1264,10 +1288,10 @@ function refreshSheet() {
     else if (sh.fixErr) g.innerHTML = '<div class="gps err">' + esc(gpsErrText(sh.fixErr)) + '</div>';
   }
   var mp = $('sh-map');
-  var previewKey = sh.fix && navigator.onLine && S.net !== 'offline' ? sh.fix.lat.toFixed(4) + ',' + sh.fix.lng.toFixed(4) : '';
+  var previewKey = !sh.savedPatient && sh.fix && navigator.onLine && S.net !== 'offline' ? sh.fix.lat.toFixed(4) + ',' + sh.fix.lng.toFixed(4) : '';
   if (mp && mp._key !== previewKey) {
     mp._key = previewKey;
-    mp.innerHTML = (sh.fix && navigator.onLine && S.net !== 'offline') ? '<iframe class="map-prev" loading="lazy" src="https://maps.google.com/maps?q=' + sh.fix.lat + ',' + sh.fix.lng + '&z=18&output=embed"></iframe>' : '';
+    mp.innerHTML = previewKey ? '<iframe class="map-prev" loading="lazy" src="https://maps.google.com/maps?q=' + sh.fix.lat + ',' + sh.fix.lng + '&z=18&output=embed"></iframe>' : '';
   }
   var saveBtn = $('sh-save');
   if (sh.kind === 'complete') {
@@ -1293,7 +1317,7 @@ function refreshSheet() {
       saveBtn.textContent = !sh.fix ? 'Waiting for GPS…' : 'Save pin';
     } else {
       saveBtn.disabled = !nameOk;
-      saveBtn.textContent = !nameOk ? 'Type the patient name' : sh.savedPatient ? 'Add delivery with saved pin' : (sh.fix ? 'Save patient and pin' : 'Save patient (pin when GPS answers)');
+      saveBtn.textContent = !nameOk ? 'Type the patient name' : scheduledToday(nameOk) ? 'Show existing stop for today' : sh.savedPatient ? 'Add delivery with saved pin' : (sh.fix ? 'Save patient and pin' : 'Save patient (pin when GPS answers)');
     }
   }
 }
@@ -1316,9 +1340,16 @@ function savePin() {
   enqueue({ type: 'pin', patient: s.patient, lat: sh.fix.lat, lng: sh.fix.lng, address: s.address || '' });
   toast('Pinned ' + s.patient + '. Next time the route goes straight here.');
 }
+function scheduledToday(name) {
+  var t = today(), k = keyOf(name);
+  return V().stops.some(function (s) {
+    return s.status === 'pending' && (s.date || t) === t && keyOf(s.patient) === k;
+  });
+}
 function driverSuggestions() {
   var sh = S.sh, q = keyOf($('n-name').value);
   if (sh.savedPatient && $('n-addr').value === (sh.savedPatient.address || '')) $('n-addr').value = '';
+  if (sh.savedPatient) $('n-amt').value = '';
   sh.savedPatient = null;
   sh.matches = q ? V().patients.filter(function (p) { return hasPin(p) && matchesSearch(p, q); }) : [];
   $('n-sugg').innerHTML = !sh.matches.length ? '' :
@@ -1332,6 +1363,7 @@ function driverSuggestions() {
 function usePatient(i) {
   var sh = S.sh, p = sh.matches && sh.matches[i];
   if (!p) return;
+  if (scheduledToday(p.name)) { showScheduled(p.name); return; }
   sh.savedPatient = p;
   $('n-name').value = p.name;
   $('n-addr').value = p.address || '';
@@ -1340,9 +1372,17 @@ function usePatient(i) {
   $('n-amt').focus();
   refreshSheet();
 }
+function showScheduled(name) {
+  closeSheet();
+  selectedDay = '';
+  $('stop-search').value = name;
+  renderDriverList();
+  toast('Already on today’s list. Use the existing stop.');
+}
 function saveNew() {
   var sh = S.sh;
   var name = $('n-name').value.trim(); if (!name) return;
+  if (scheduledToday(name)) { showScheduled(name); return; }
   var now = $('n-now').checked, id = uid(), fix = goodFix(sh.fix) ? sh.fix : null, addr = $('n-addr').value.trim();
   var known = findPat(V().patients, name), reuse = hasPin(known);
   if (reuse && !sh.savedPatient) {
@@ -1350,13 +1390,20 @@ function saveNew() {
     toast('Select the saved patient or add an initial for a different patient.');
     return;
   }
-  if (sh.savedPatient && (!reuse || keyOf(addr) !== keyOf(known.address) || keyOf(name) !== keyOf(sh.savedPatient.name))) {
+  if (sh.savedPatient && (!reuse || num(known.lat) !== num(sh.savedPatient.lat) || num(known.lng) !== num(sh.savedPatient.lng))) {
+    driverSuggestions();
+    toast('Saved pin changed. Check the patient and select again.');
+    return;
+  }
+  if (sh.savedPatient && (keyOf(addr) !== keyOf(known.address) || keyOf(name) !== keyOf(sh.savedPatient.name))) {
     toast('For a different address, use a distinct name, such as a last name with an initial.');
     return;
   }
   var maxSeq = openStops().reduce(function (m, s) { return Math.max(m, num(s.seq)); }, 0);
   var op = { type: 'add', stop: { id: id, created: new Date().toISOString(), date: today(), seq: String(maxSeq + 1), patient: name,
     address: addr, amount: money($('n-amt').value), lat: !reuse && fix ? fix.lat : '', lng: !reuse && fix ? fix.lng : '', addedBy: 'driver' } };
+  selectedDay = '';
+  $('stop-search').value = '';
   closeSheet();
   enqueue(op);
   if (!reuse && !fix) waitForFix({ id: id, type: 'add', opId: op.opId, patient: name, address: addr, fallback: sh.stale || null });
@@ -1391,7 +1438,10 @@ document.addEventListener('click', function (e) {
   else if (cmd === 'role') { S.cfg.role = arg; saveCfg(); S.tab = 'stops'; S.filter = 'open'; closeSheet(); renderAll(); startDriverLoc(); scheduleSync(100); }
   else if (cmd === 'run-day') { selectedDay = arg === today() ? '' : arg; S.nearest = false; renderDynamic(); }
   else if (cmd === 'tab') { S.tab = arg; S.expanded = null; renderAll(); }
-  else if (cmd === 'filter') { S.filter = arg; S.expanded = null; renderDynamic(); }
+  else if (cmd === 'filter') {
+    $('stop-search').value = ''; $('saved-results').innerHTML = '';
+    S.filter = arg; S.expanded = null; renderDynamic();
+  }
   else if (cmd === 'sync' && S.cfg.pinBad) openSheet({ kind: 'repin' });
   else if (cmd === 'sync') { S.err = ''; sync(); }
   else if (cmd === 'repin') openSheet({ kind: 'repin' });
@@ -1436,7 +1486,9 @@ document.addEventListener('click', function (e) {
   }
   else if (cmd === 'cancel-stop') { if (confirmBox('Cancel this delivery? It will leave the driver\'s list.')) { enqueue({ type: 'update', id: arg, fields: { status: 'cancelled' } }); S.expanded = null; } }
   else if (cmd === 'move') {
-    var id = parts[1], dir = +parts[2], list = openStops(), i = -1;
+    var id = parts[1], dir = +parts[2], target = findStop(V().stops, id), i = -1;
+    if (!target || S.filter !== 'open' || keyOf($('stop-search').value)) return;
+    var list = openStops().filter(function (x) { return (x.date || today()) === (target.date || today()); });
     for (var k = 0; k < list.length; k++) if (list[k].id === id) i = k;
     var j = i + dir; if (i < 0 || j < 0 || j >= list.length) return;
     var tmp = list[i]; list[i] = list[j]; list[j] = tmp;
