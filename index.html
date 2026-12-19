@@ -97,6 +97,8 @@ input.i:focus,textarea.i:focus{outline:none;border-color:var(--nav)}
 .sugg button{display:block;width:100%;text-align:left;border:0;border-bottom:1px solid var(--line);background:#fff;padding:10px 12px}
 .sugg button:last-child{border-bottom:0}
 .sugg small{display:block;color:var(--mute)}
+.sugg{max-height:220px;overflow-y:auto;overflow-wrap:anywhere}
+.sugg button{min-height:46px;font-size:16px}
 
 /* cash */
 .tiles{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}
@@ -157,7 +159,7 @@ input.i:focus,textarea.i:focus{outline:none;border-color:var(--nav)}
 <script>
 'use strict';
 var DEFAULT_URL = '';
-var APP_VERSION = '2.5.1';
+var APP_VERSION = '2.5.2';
 var K = { cfg: 'drs_cfg', snap: 'drs_snap', out: 'drs_outbox', meta: 'drs_meta' };
 var IN_GAS = !!(window.google && google.script && google.script.run);
 
@@ -451,7 +453,7 @@ function sync() {
     batch.push(S.out[i]); size += sz;
   }
   var body = { action: 'sync', pin: S.cfg.pin, ops: batch, device: S.cfg.device, role: S.cfg.role };
-  if (!batch.length && S.meta.rev) body.rev = S.meta.rev; // "anything new since this?"
+  if (!batch.length && S.meta.rev && S.meta.lookupRole === S.cfg.role) body.rev = S.meta.rev;
   if (S.cfg.role === 'driver' && goodFix(S.lastFix)) body.loc = S.lastFix;
   var sentOps = batch.length;
   if (sentOps && S.fixWait.length) {
@@ -485,7 +487,7 @@ function sync() {
     if (hadQueue) save(K.out, S.out);
     if (res.same) { if (res.driverLoc) S.snap.driverLoc = res.driverLoc; }
     else { S.snap = res.data || S.snap; }
-    if (!res.same) save(K.snap, S.snap);
+    if (!res.same) { save(K.snap, S.snap); S.meta.lookupRole = body.role; }
     if (res.rev) S.meta.rev = res.rev;
     S.meta.lastSync = Date.now(); save(K.meta, S.meta);
     S.net = 'online'; S.err = ''; S.busy = false; S.backoff = 5000;
@@ -924,8 +926,17 @@ function amtHtml(s) {
 }
 
 /* ---------------------------------------------------------------- pharmacy */
+function searchBar() {
+  return '<label class="f" for="stop-search">Search by name or address</label>' +
+    '<input class="i mb" type="search" id="stop-search" autocomplete="off" spellcheck="false" placeholder="Last name, street or house number">';
+}
+function matchesSearch(record, query) {
+  var text = keyOf(record.patient || record.name) + ' ' + keyOf(record.address);
+  return query.split(' ').every(function (word) { return text.indexOf(word) !== -1; });
+}
 function pharmShellHtml() {
   return '<div class="card"><h3>Add a delivery</h3>' +
+    searchBar() + '<div id="saved-results" aria-live="polite"></div>' +
     '<label class="f" for="a-date">Delivery date</label><input class="i mb" type="date" id="a-date" required min="' + today() + '" value="' + today() + '">' +
     '<label class="f">Patient last name</label><input class="i mb" id="a-name" autocomplete="off" placeholder="e.g. Sawatzky">' +
     '<div id="a-sugg"></div>' +
@@ -951,8 +962,11 @@ function renderPharmList() {
     .map(function (c) { return '<button class="chip ' + (S.filter === c[0] ? 'on' : '') + '" data-act="filter:' + c[0] + '">' + c[1] + ' · ' + c[2] + '</button>'; }).join('');
   if ($('chips')._h !== chips) { $('chips').innerHTML = chips; $('chips')._h = chips; }
   var rows = S.filter === 'nd' ? nd : S.filter === 'done' ? dt : S.filter === 'all' ? all.slice().reverse() : o;
+  var query = keyOf($('stop-search').value);
+  if (query) rows = rows.filter(function (s) { return matchesSearch(s, query); });
   var html;
-  if (!rows.length) html = '<div class="empty">' + (S.filter === 'open' ? 'No deliveries waiting.' : 'Nothing here.') + '</div>';
+  if (!rows.length && query) html = '<div class="empty">No matching deliveries in this list.</div>';
+  else if (!rows.length) html = '<div class="empty">' + (S.filter === 'open' ? 'No deliveries waiting.' : 'Nothing here.') + '</div>';
   else html = rows.map(function (s, idx) {
     var open = S.expanded === s.id;
     var h = '<div class="stop s-' + esc(s.status) + '"><div class="stop-main" data-act="expand:' + esc(s.id) + '">' +
@@ -994,10 +1008,13 @@ function pharmEditHtml(s, idx, n) {
   if (hasPin(s)) h += ' <a class="link" href="' + pinUrl(s.lat, s.lng) + '" target="_blank" rel="noopener">See pin on map</a>';
   return h + '</div>';
 }
-function suggestHtml(q) {
-  var k = keyOf(q); if (k.length < 2) return '';
-  var m = V().patients.filter(function (p) { return keyOf(p.name).indexOf(k) >= 0; }).slice(0, 5);
-  if (!m.length) return '';
+function suggestHtml(q, search) {
+  var k = keyOf(q);
+  S.suggest = [];
+  if (!k || (!search && k.length < 2)) return '';
+  var m = V().patients.filter(function (p) { return search ? matchesSearch(p, k) : keyOf(p.name).indexOf(k) >= 0; });
+  if (!m.length) return search ? '<div class="muted mb">No saved patient found. Enter a new delivery below.</div>' : '';
+  if (!search) m = m.slice(0, 5);
   S.suggest = m;
   return '<div class="sugg">' + m.map(function (p, i) {
     return '<button data-act="pick:' + i + '"><b>' + esc(p.name) + '</b><small>' + esc(p.address || '') + (hasPin(p) ? ' · pinned' : '') + '</small></button>';
@@ -1018,6 +1035,7 @@ function addStopFromForm() {
     amount: money($('a-amt').value), lat: pin ? pin.lat : '', lng: pin ? pin.lng : '', addedBy: 'pharmacy'
   }});
   ['a-name', 'a-addr', 'a-amt', 'a-phone', 'a-pin', 'a-note'].forEach(function (id) { if ($(id)) $(id).value = ''; });
+  $('stop-search').value = ''; $('saved-results').innerHTML = ''; S.suggest = [];
   $('a-sugg').innerHTML = ''; $('a-pinmsg').textContent = ''; S.add = {};
   S.filter = 'open'; renderDynamic();
   toast('Added ' + name + ' for ' + niceDate(date) + '.');
@@ -1027,7 +1045,7 @@ function addStopFromForm() {
 /* ------------------------------------------------------------------- driver */
 function driverShellHtml() {
   return '<button class="btn nav full mb" style="min-height:58px;font-size:17px" data-act="new-here">+ New patient here — pin my location</button>' +
-    '<div id="dhead"></div><div id="list"></div>';
+    '<div id="dhead"></div>' + searchBar() + '<div id="list"></div>';
 }
 function renderDriverList() {
   var list = $('list'); if (!list) return;
@@ -1043,8 +1061,14 @@ function renderDriverList() {
   }
   h = dayBar() + (runDay() !== today() ? '<p class="mb"><b>Selected delivery date · ' + esc(niceDate(runDay())) + '</b></p>' : '') + h;
   if ($('dhead')._h !== h) { $('dhead').innerHTML = h; $('dhead')._h = h; }
+  var query = keyOf($('stop-search').value);
+  if (query) {
+    o = o.filter(function (s) { return matchesSearch(s, query); });
+    dt = dt.filter(function (s) { return matchesSearch(s, query); });
+  }
   var html;
-  if (!o.length && !dt.length) html = '<div class="empty">No deliveries for this date. Select another date above if available.</div>';
+  if (!o.length && !dt.length && query) html = '<div class="empty">No matches for this date. Clear the search or select another date.</div>';
+  else if (!o.length && !dt.length) html = '<div class="empty">No deliveries for this date. Select another date above if available.</div>';
   else {
     var lastDay = null;
     html = o.map(function (s) {
@@ -1191,7 +1215,8 @@ function buildSheet() {
       '<div id="sh-gps"></div><div id="sh-map"></div>' +
       '<button class="btn ghost full mb" data-act="retry-gps">Try again / refresh location</button>' +
       (sh.kind === 'new' ?
-        '<label class="f">Patient last name</label><input class="i mb" id="n-name" autocomplete="off">' +
+        '<label class="f" for="n-name">Patient last name</label><input class="i mb" id="n-name" placeholder="Search name or address, or type a new name" autocomplete="off" spellcheck="false">' +
+        '<div id="n-sugg" aria-live="polite"></div>' +
         '<label class="f">Address or landmark (optional)</label><input class="i mb" id="n-addr" placeholder="Blue barn, 2nd driveway">' +
         '<label class="f">$ owing (blank if prepaid)</label><input class="i num mb" id="n-amt" inputmode="decimal">' +
         '<label class="row mb" style="font-weight:700"><input type="checkbox" id="n-now" checked style="width:22px;height:22px"> Delivering it right now</label>' : '') +
@@ -1268,7 +1293,7 @@ function refreshSheet() {
       saveBtn.textContent = !sh.fix ? 'Waiting for GPS…' : 'Save pin';
     } else {
       saveBtn.disabled = !nameOk;
-      saveBtn.textContent = !nameOk ? 'Type the patient name' : (sh.fix ? 'Save patient and pin' : 'Save patient (pin when GPS answers)');
+      saveBtn.textContent = !nameOk ? 'Type the patient name' : sh.savedPatient ? 'Add delivery with saved pin' : (sh.fix ? 'Save patient and pin' : 'Save patient (pin when GPS answers)');
     }
   }
 }
@@ -1291,17 +1316,51 @@ function savePin() {
   enqueue({ type: 'pin', patient: s.patient, lat: sh.fix.lat, lng: sh.fix.lng, address: s.address || '' });
   toast('Pinned ' + s.patient + '. Next time the route goes straight here.');
 }
+function driverSuggestions() {
+  var sh = S.sh, q = keyOf($('n-name').value);
+  if (sh.savedPatient && $('n-addr').value === (sh.savedPatient.address || '')) $('n-addr').value = '';
+  sh.savedPatient = null;
+  sh.matches = q ? V().patients.filter(function (p) { return hasPin(p) && matchesSearch(p, q); }) : [];
+  $('n-sugg').innerHTML = !sh.matches.length ? '' :
+    '<div class="muted mb">Select a saved pin or keep typing a new name.</div><div class="sugg">' +
+    sh.matches.map(function (p, i) {
+      return '<button type="button" data-act="use-patient:' + i + '"><b>' + esc(p.name) +
+        '</b><small>' + esc(p.address || 'Saved GPS pin') + '</small></button>';
+    }).join('') + '</div>';
+  refreshSheet();
+}
+function usePatient(i) {
+  var sh = S.sh, p = sh.matches && sh.matches[i];
+  if (!p) return;
+  sh.savedPatient = p;
+  $('n-name').value = p.name;
+  $('n-addr').value = p.address || '';
+  $('n-sugg').innerHTML = '<div class="muted mb">Using the saved pin. <a target="_blank" rel="noopener" href="' +
+    pinUrl(p.lat, p.lng) + '">View on map</a></div>';
+  $('n-amt').focus();
+  refreshSheet();
+}
 function saveNew() {
   var sh = S.sh;
   var name = $('n-name').value.trim(); if (!name) return;
   var now = $('n-now').checked, id = uid(), fix = goodFix(sh.fix) ? sh.fix : null, addr = $('n-addr').value.trim();
+  var known = findPat(V().patients, name), reuse = hasPin(known);
+  if (reuse && !sh.savedPatient) {
+    driverSuggestions();
+    toast('Select the saved patient or add an initial for a different patient.');
+    return;
+  }
+  if (sh.savedPatient && (!reuse || keyOf(addr) !== keyOf(known.address) || keyOf(name) !== keyOf(sh.savedPatient.name))) {
+    toast('For a different address, use a distinct name, such as a last name with an initial.');
+    return;
+  }
   var maxSeq = openStops().reduce(function (m, s) { return Math.max(m, num(s.seq)); }, 0);
   var op = { type: 'add', stop: { id: id, created: new Date().toISOString(), date: today(), seq: String(maxSeq + 1), patient: name,
-    address: addr, amount: money($('n-amt').value), lat: fix ? fix.lat : '', lng: fix ? fix.lng : '', addedBy: 'driver' } };
+    address: addr, amount: money($('n-amt').value), lat: !reuse && fix ? fix.lat : '', lng: !reuse && fix ? fix.lng : '', addedBy: 'driver' } };
   closeSheet();
   enqueue(op);
-  if (!fix) waitForFix({ id: id, type: 'add', opId: op.opId, patient: name, address: addr, fallback: sh.stale || null });
-  toast(fix ? 'Saved ' + name + ' with this location.' : 'Saved ' + name + '. The pin attaches when GPS answers.');
+  if (!reuse && !fix) waitForFix({ id: id, type: 'add', opId: op.opId, patient: name, address: addr, fallback: sh.stale || null });
+  toast(reuse ? 'Delivery added with saved pin.' : fix ? 'Saved ' + name + ' with this location.' : 'Saved ' + name + '. The pin attaches when GPS answers.');
   if (now) { openSheet({ kind: 'complete', id: id, fix: fix }); }
 }
 
@@ -1348,9 +1407,11 @@ document.addEventListener('click', function (e) {
   else if (cmd === 'add-stop') addStopFromForm();
   else if (cmd === 'pick') {
     var p = S.suggest && S.suggest[+arg]; if (!p) return;
-    $('a-name').value = p.name; if (p.address) $('a-addr').value = p.address; if (p.phone && $('a-phone')) $('a-phone').value = p.phone;
+    $('a-name').value = p.name; $('a-addr').value = p.address || ''; $('a-phone').value = p.phone || '';
+    $('a-pin').value = ''; $('a-pinmsg').textContent = '';
+    $('stop-search').value = ''; $('saved-results').innerHTML = ''; S.suggest = [];
     S.add = { pin: hasPin(p) ? { lat: p.lat, lng: p.lng } : null };
-    $('a-sugg').innerHTML = ''; $('a-amt').focus();
+    $('a-sugg').innerHTML = ''; renderPharmList(); $('a-amt').focus();
   }
   else if (cmd === 'expand') { S.expanded = S.expanded === arg ? null : arg; renderDynamic(); }
   else if (cmd === 'save-edit') {
@@ -1384,6 +1445,7 @@ document.addEventListener('click', function (e) {
   else if (cmd === 'complete') openSheet({ kind: 'complete', id: arg });
   else if (cmd === 'pin-here') openSheet({ kind: 'pin', id: arg });
   else if (cmd === 'new-here') openSheet({ kind: 'new' });
+  else if (cmd === 'use-patient') usePatient(+arg);
   else if (cmd === 'retry-gps') grabGps();
   else if (cmd === 'outcome') { S.sh.outcome = arg; refreshSheet(); }
   else if (cmd === 'method') { S.sh.method = arg; refreshSheet(); }
@@ -1411,10 +1473,21 @@ function confirmBox(msg) { try { return window.confirm(msg); } catch (e) { retur
 
 document.addEventListener('input', function (e) {
   var id = e.target.id;
-  if (id === 'a-name') { $('a-sugg').innerHTML = suggestHtml(e.target.value); S.add = {}; }
+  if (id === 'stop-search') {
+    if ($('saved-results')) {
+      $('a-sugg').innerHTML = '';
+      $('saved-results').innerHTML = suggestHtml(e.target.value, true);
+      renderPharmList();
+    } else renderDriverList();
+  }
+  else if (id === 'a-name') {
+    $('stop-search').value = ''; $('saved-results').innerHTML = ''; renderPharmList();
+    $('a-sugg').innerHTML = suggestHtml(e.target.value); S.add = {};
+  }
   else if (id === 'a-pin') { var c = parseCoords(e.target.value); $('a-pinmsg').textContent = e.target.value.trim() ? (c ? 'Pin read: ' + c.lat + ', ' + c.lng : 'Paste coordinates (long-press the spot in Google Maps) or a full maps link.') : ''; }
   else if (id === 'c-counted') updateCashTotals();
-  else if (id === 'sh-amt' || id === 'n-name') refreshSheet();
+  else if (id === 'n-name') driverSuggestions();
+  else if (id === 'sh-amt') refreshSheet();
 });
 document.addEventListener('change', function (e) {
   var t = e.target;
