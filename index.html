@@ -159,7 +159,7 @@ input.i:focus,textarea.i:focus{outline:none;border-color:var(--nav)}
 <script>
 'use strict';
 var DEFAULT_URL = '';
-var APP_VERSION = '2.5.3';
+var APP_VERSION = '2.5.4';
 var K = { cfg: 'drs_cfg', snap: 'drs_snap', out: 'drs_outbox', meta: 'drs_meta' };
 var IN_GAS = !!(window.google && google.script && google.script.run);
 
@@ -687,9 +687,10 @@ function compressPhoto(file) {
 
 /* --------------------------------------------------------------- derived sets */
 function V() { if (!S.view) computeView(); return S.view; }
-// Lists only show the current week (Monday to Sunday). Older deliveries drop off the screen; cash still held is tracked separately and never hidden.
+// Delivered and cancelled stops drop off these lists after the current week (Monday to Sunday).
+// Pending, no-answer and returned stops stay until someone resolves them. Cash still held is tracked separately and never hidden.
 function weekStart() { var d = new Date(); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
-function weekStops() { var start = weekStart(); return V().stops.filter(function(s){ return (s.date || dayOf(s.created) || today()) >= start; }); }
+function weekStops() { var start = weekStart(); return V().stops.filter(function(s){ return s.status === 'pending' || needsRetry(s) || (s.date || dayOf(s.created) || today()) >= start; }); }
 function openStops() { return weekStops().filter(function (s) { return s.status === 'pending'; }); }
 // Keep different runs separate, even when sorting by distance or opening Maps.
 var selectedDay = '', screenDay = today();
